@@ -1,0 +1,525 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Watch Together</title>
+<style>
+  :root {
+    --bg: #f6f5f2; --panel: #ffffff; --text: #1d1d1f; --muted: #6b6b70;
+    --border: #e2e0db; --accent: #d92d20; --accent-text: #ffffff;
+    --good: #1a7f37; --bad: #c62828; --warn-bg: #fff4d6; --warn-text: #6b4e00;
+    --input: #fbfaf8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #141416; --panel: #1e1e21; --text: #ececee; --muted: #9a9aa2;
+      --border: #313136; --accent: #ff5148; --accent-text: #ffffff;
+      --good: #4cc26b; --bad: #ff6b6b; --warn-bg: #3a2f10; --warn-text: #f3d27a;
+      --input: #17171a;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #141416; --panel: #1e1e21; --text: #ececee; --muted: #9a9aa2;
+    --border: #313136; --accent: #ff5148; --accent-text: #ffffff;
+    --good: #4cc26b; --bad: #ff6b6b; --warn-bg: #3a2f10; --warn-text: #f3d27a;
+    --input: #17171a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 960px; margin: 0 auto; padding: 20px 16px 48px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
+  h1 { font-size: 22px; margin: 0; letter-spacing: -0.01em; }
+  .status { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+  .status.good .dot { background: var(--good); }
+  .status.bad .dot { background: var(--bad); }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .grow { flex: 1 1 200px; min-width: 0; }
+  .or { color: var(--muted); padding: 0 4px; }
+  input {
+    font: inherit; color: var(--text); background: var(--input);
+    border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; width: 100%;
+  }
+  input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  #joinCode { text-transform: uppercase; letter-spacing: 0.15em; width: 9.5em; flex: 0 0 auto; }
+  button {
+    font: inherit; font-weight: 600; cursor: pointer; border-radius: 8px; padding: 9px 14px;
+    border: 1px solid var(--border); background: var(--panel); color: var(--text); white-space: nowrap;
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+  button:disabled { opacity: .5; cursor: default; }
+  .code { font: 700 22px/1 ui-monospace, "Cascadia Mono", Consolas, monospace; letter-spacing: 0.18em; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .warn { background: var(--warn-bg); color: var(--warn-text); border-radius: 10px; padding: 10px 14px; margin-bottom: 12px; font-size: 14px; }
+  .warn code { font-family: ui-monospace, Consolas, monospace; }
+  .error { color: var(--bad); font-size: 14px; margin-top: 8px; }
+  .player-wrap { position: relative; aspect-ratio: 16 / 9; background: #000; border-radius: 12px; overflow: hidden; }
+  .player-wrap iframe, #player { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  #placeholder { position: absolute; inset: 0; display: grid; place-items: center; color: #9a9aa2; text-align: center; padding: 16px; }
+  #notice { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 2; box-shadow: 0 4px 20px rgba(0,0,0,.4); }
+  #log { list-style: none; margin: 12px 0 0; padding: 0; font-size: 13px; color: var(--muted); }
+  #log li { padding: 2px 0; }
+  #log time { font-variant-numeric: tabular-nums; margin-right: 8px; opacity: .7; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Watch Together</h1>
+    <span id="status" class="status"><span class="dot"></span><span id="statusText">Not connected</span></span>
+  </header>
+
+  <div id="fileWarn" class="warn" hidden>
+    This page is opened straight from disk (<code>file://</code>). YouTube often refuses to play embeds there.
+    Serve it instead: run <code>python -m http.server</code> in this folder and open
+    <code>http://localhost:8000/</code>, or upload it somewhere like GitHub Pages or Netlify Drop
+    so your friend can use the same link.
+  </div>
+
+  <section class="panel" id="connectPanel">
+    <div class="row">
+      <button id="createBtn" class="primary">Create a room</button>
+      <span class="or">or</span>
+      <input id="joinCode" maxlength="6" placeholder="CODE" autocomplete="off" spellcheck="false">
+      <button id="joinBtn">Join</button>
+    </div>
+    <div id="joinHint" class="muted" hidden style="margin-top:8px"></div>
+    <div id="connectError" class="error" hidden></div>
+  </section>
+
+  <section class="panel" id="roomPanel" hidden>
+    <div class="row" style="justify-content:space-between">
+      <div class="row">
+        <span class="muted">Room code</span>
+        <span id="codeOut" class="code"></span>
+        <button id="copyCodeBtn">Copy code</button>
+        <button id="copyLinkBtn">Copy invite link</button>
+      </div>
+      <div class="row">
+        <span id="peopleOut" class="muted"></span>
+        <button id="leaveBtn">Leave</button>
+      </div>
+    </div>
+    <div id="localNote" class="muted" hidden style="margin-top:8px">
+      You're running this page locally, so the invite link won't work for your friend. Send them the code
+      and have them open their own copy of this page.
+    </div>
+  </section>
+
+  <section class="panel">
+    <form id="loadForm" class="row">
+      <input id="urlInput" class="grow" placeholder="Paste a YouTube link or video ID" autocomplete="off">
+      <button class="primary" type="submit">Load video</button>
+    </form>
+    <div id="loadError" class="error" hidden></div>
+  </section>
+
+  <div class="player-wrap">
+    <div id="player"></div>
+    <div id="placeholder">Load a video. Everyone in the room sees it, and play, pause and seeking stay in sync.</div>
+    <button id="notice" class="primary" hidden>Click to start playback</button>
+  </div>
+
+  <ul id="log"></ul>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+(() => {
+  "use strict";
+
+  // ---------- constants & state ----------
+  const PREFIX = "wt-sync-v1-";           // namespaced PeerJS id so codes don't collide with other apps
+  const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const $ = (id) => document.getElementById(id);
+
+  let peer = null;
+  let isHost = false;
+  let roomCode = null;
+  const links = new Map();                // peerId -> { conn, rtt, pingTimer }
+
+  let apiReady = false, player = null, playerReady = false, currentVideo = null;
+  // The group's agreed playback state. `time` was the position at local clock `at` (performance.now()).
+  let shared = { playing: false, time: 0, rate: 1, at: performance.now() };
+  let graceUntil = 0;                     // ignore player events right after we change the player ourselves
+  let lastStable = null;                  // last of PLAYING/PAUSED/ENDED
+  let lastPoll = null, lastCorrection = 0, graceTimer = null;
+
+  const now = () => performance.now();
+  const predicted = () => shared.time + (shared.playing ? (now() - shared.at) / 1000 * shared.rate : 0);
+  const fmt = (t) => {
+    t = Math.max(0, Math.floor(t));
+    const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = String(t % 60).padStart(2, "0");
+    return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
+  };
+
+  // ---------- UI helpers ----------
+  function setStatus(text, kind) {
+    $("statusText").textContent = text;
+    $("status").className = "status" + (kind ? " " + kind : "");
+  }
+  function log(text) {
+    const li = document.createElement("li");
+    const d = new Date();
+    li.innerHTML = `<time>${d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>`;
+    li.append(text);
+    $("log").prepend(li);
+    while ($("log").children.length > 8) $("log").lastChild.remove();
+  }
+  function showError(id, text) { const el = $(id); el.textContent = text || ""; el.hidden = !text; }
+  const isLocal = location.protocol === "file:" || /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+  const inviteLink = () => location.href.split("#")[0] + "#join=" + roomCode;
+
+  function showRoom() {
+    $("connectPanel").hidden = true;
+    $("roomPanel").hidden = false;
+    $("codeOut").textContent = roomCode;
+    $("copyLinkBtn").hidden = isLocal;
+    $("localNote").hidden = !isLocal || !isHost;
+  }
+  function setPeople(n) { $("peopleOut").textContent = n === 1 ? "Just you" : `${n} people watching`; }
+
+  async function copy(text, btn) {
+    try { await navigator.clipboard.writeText(text); }
+    catch { prompt("Copy this:", text); return; }
+    const old = btn.textContent; btn.textContent = "Copied!"; setTimeout(() => (btn.textContent = old), 1200);
+  }
+
+  // ---------- YouTube URL parsing ----------
+  function parseStart(t) {
+    if (!t) return 0;
+    if (/^\d+$/.test(t)) return +t;
+    const m = t.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/);
+    return m ? (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0) : 0;
+  }
+  function parseVideo(input) {
+    input = input.trim();
+    if (/^[\w-]{11}$/.test(input)) return { id: input, start: 0 };
+    try {
+      const u = new URL(/^https?:\/\//i.test(input) ? input : "https://" + input);
+      const host = u.hostname.replace(/^(www|m|music)\./, "");
+      const start = parseStart(u.searchParams.get("t") || u.searchParams.get("start"));
+      let id = null;
+      if (host === "youtu.be") id = u.pathname.slice(1, 12);
+      else if (/(^|\.)youtube(-nocookie)?\.com$/.test(host)) {
+        id = u.searchParams.get("v");
+        if (!id) { const m = u.pathname.match(/\/(?:embed|shorts|live|v)\/([\w-]{11})/); id = m && m[1]; }
+      }
+      if (id && /^[\w-]{11}$/.test(id)) return { id, start };
+    } catch {}
+    return null;
+  }
+
+  // ---------- networking ----------
+  function sendToGroup(msg) {
+    if (isHost) broadcast(msg);
+    else for (const l of links.values()) if (l.conn.open) l.conn.send(msg);
+  }
+  function broadcast(msg, exceptId) {
+    for (const [id, l] of links) if (id !== exceptId && l.conn.open) l.conn.send(msg);
+  }
+  function updateCount() {
+    const n = links.size + 1;
+    setPeople(n);
+    broadcast({ type: "count", n });
+  }
+
+  function makeCode() {
+    let s = "";
+    for (const b of crypto.getRandomValues(new Uint8Array(6))) s += ALPHABET[b % ALPHABET.length];
+    return s;
+  }
+
+  function createRoom() {
+    showError("connectError");
+    $("createBtn").disabled = $("joinBtn").disabled = true;
+    setStatus("Creating room…");
+    const code = makeCode();
+    peer = new Peer(PREFIX + code, { debug: 1 });
+    peer.on("open", () => {
+      isHost = true; roomCode = code;
+      showRoom(); setPeople(1);
+      setStatus("Room open, waiting for friends", "good");
+      log(`Room ${code} created. Send the code to a friend.`);
+    });
+    peer.on("connection", setupConn);
+    peer.on("error", (err) => {
+      if (err.type === "unavailable-id" && !roomCode) { peer.destroy(); createRoom(); return; }
+      handlePeerError(err);
+    });
+    peer.on("disconnected", () => { if (!peer.destroyed) peer.reconnect(); });
+  }
+
+  function joinRoom(code) {
+    code = code.trim().toUpperCase();
+    if (!/^[A-Z0-9]{6}$/.test(code)) { showError("connectError", "Codes are 6 letters/numbers."); return; }
+    showError("connectError");
+    $("createBtn").disabled = $("joinBtn").disabled = true;
+    setStatus("Connecting…");
+    peer = new Peer({ debug: 1 });
+    peer.on("open", () => {
+      const conn = peer.connect(PREFIX + code, { reliable: true });
+      setupConn(conn);
+      setTimeout(() => {
+        if (!conn.open && !roomCode) { handlePeerError({ type: "timeout" }); }
+      }, 15000);
+    });
+    peer.on("error", handlePeerError);
+    peer.on("disconnected", () => { if (!peer.destroyed) peer.reconnect(); });
+    peer._wtCode = code;
+  }
+
+  function handlePeerError(err) {
+    console.warn("PeerJS error", err);
+    const msg = {
+      "peer-unavailable": "Room not found. Check the code, and make sure the host still has the page open.",
+      "network": "Lost connection to the signaling server. Check your internet connection.",
+      "server-error": "The signaling server is having trouble. Try again in a moment.",
+      "browser-incompatible": "This browser doesn't support WebRTC.",
+      "timeout": "Couldn't reach the room. A strict firewall or network may be blocking peer-to-peer connections.",
+    }[err.type] || `Connection error (${err.type || err.message || err}).`;
+    if (!roomCode) {                       // still on the connect screen
+      if (peer) peer.destroy();
+      peer = null;
+      $("createBtn").disabled = $("joinBtn").disabled = false;
+      showError("connectError", msg);
+      setStatus("Not connected", "bad");
+    } else {
+      log(msg);
+    }
+  }
+
+  function setupConn(conn) {
+    const link = { conn, rtt: null, pingTimer: null };
+    conn.on("open", () => {
+      links.set(conn.peer, link);
+      const ping = () => conn.open && conn.send({ type: "ping", t: now() });
+      ping(); link.pingTimer = setInterval(ping, 2000);
+      if (isHost) {
+        updateCount();
+        log("A friend joined.");
+        if (currentVideo) conn.send({ type: "load", videoId: currentVideo, time: predicted(), playing: shared.playing, rate: shared.rate });
+      } else {
+        roomCode = peer._wtCode;
+        showRoom();
+        setStatus("Connected", "good");
+        log(`Joined room ${roomCode}.`);
+      }
+    });
+    conn.on("data", (msg) => handleMessage(link, msg));
+    conn.on("close", () => {
+      clearInterval(link.pingTimer);
+      links.delete(conn.peer);
+      if (isHost) { updateCount(); log("A friend left."); }
+      else if (roomCode) { setStatus("Disconnected. The host left or the connection dropped.", "bad"); log("Disconnected from room."); }
+    });
+    conn.on("error", (e) => console.warn("conn error", e));
+  }
+
+  function handleMessage(link, msg) {
+    if (!msg || typeof msg !== "object") return;
+    switch (msg.type) {
+      case "ping": link.conn.send({ type: "pong", t: msg.t }); break;
+      case "pong": {
+        const r = now() - msg.t;
+        link.rtt = link.rtt == null ? r : link.rtt * 0.7 + r * 0.3;
+        break;
+      }
+      case "count": setPeople(msg.n); break;
+      case "load":
+      case "state": {
+        if (typeof msg.time !== "number") return;
+        const latency = (link.rtt ?? 100) / 2;
+        applyRemote(msg, latency);
+        if (isHost) {                      // relay to everyone else, adding the sender's half-RTT
+          const fwd = { ...msg };
+          if (fwd.playing) fwd.time += latency / 1000 * (fwd.rate || 1);
+          broadcast(fwd, link.conn.peer);
+        }
+        break;
+      }
+    }
+  }
+
+  // ---------- applying remote state ----------
+  function applyRemote(msg, latencyMs) {
+    shared = { playing: !!msg.playing, time: msg.time, rate: msg.rate || 1, at: now() - latencyMs };
+    if (msg.type === "load" && msg.videoId !== currentVideo) {
+      if (!/^[\w-]{11}$/.test(msg.videoId)) return;
+      showVideo(msg.videoId);
+      $("urlInput").value = "https://youtu.be/" + msg.videoId;
+      log("Friend loaded a new video.");
+      return;
+    }
+    syncPlayerToShared();
+    if (msg.type === "state") log(`Friend ${shared.playing ? "played" : "paused"} at ${fmt(shared.time)}.`);
+  }
+
+  function setGrace(ms) {
+    graceUntil = now() + ms;
+    clearTimeout(graceTimer);
+    graceTimer = setTimeout(reconcile, ms + 100);
+  }
+
+  // After our own changes settle: make sure the player matches the group.
+  function reconcile() {
+    if (!playerReady) return;
+    const st = player.getPlayerState();
+    if (shared.playing && st !== 1 && st !== 3) $("notice").hidden = false;   // autoplay was probably blocked
+    else if (!shared.playing && (st === 1 || st === 3)) player.pauseVideo();
+  }
+
+  function syncPlayerToShared() {
+    if (!playerReady || !currentVideo) return;
+    const target = predicted();
+    const st = player.getPlayerState();
+    if (player.getPlaybackRate() !== shared.rate) player.setPlaybackRate(shared.rate);
+    setGrace(shared.playing ? 3000 : 1500);
+
+    if (st === -1 || st === 5) {           // not started yet: seekTo would auto-play, so (re)cue instead
+      if (shared.playing) player.loadVideoById({ videoId: currentVideo, startSeconds: target });
+      else if (Math.abs(target - player.getCurrentTime()) > 0.5) player.cueVideoById({ videoId: currentVideo, startSeconds: target });
+    } else {
+      if (Math.abs(player.getCurrentTime() - target) > 0.5) player.seekTo(target, true);
+      if (shared.playing) { if (st !== 1 && st !== 3) player.playVideo(); }
+      else player.pauseVideo();
+    }
+    lastPoll = { cur: target, at: now(), playing: shared.playing };
+    if (!shared.playing) $("notice").hidden = true;
+  }
+
+  // ---------- local player events ----------
+  function reportLocal() {
+    if (!playerReady || !currentVideo) return;
+    const st = player.getPlayerState();
+    const playing = st === 1 || (st === 3 && shared.playing);
+    const cur = player.getCurrentTime();
+    const rate = player.getPlaybackRate();
+    if (shared.playing === playing && shared.rate === rate && Math.abs(cur - predicted()) < 1.0) return; // nothing new
+    shared = { playing, time: cur, rate, at: now() };
+    sendToGroup({ type: "state", playing, time: cur, rate });
+  }
+
+  function onStateChange(e) {
+    const s = e.data;
+    const prevStable = lastStable;
+    if (s === 0 || s === 1 || s === 2) lastStable = s;
+    if (s === 1) $("notice").hidden = true;
+    if (s !== 0 && s !== 1 && s !== 2) return;   // ignore buffering / cued / unstarted
+    if (now() < graceUntil) return;
+    if (s === 1 && shared.playing && prevStable !== 1) {
+      // We started playing while the group was already playing (e.g. after autoplay was blocked):
+      // catch up to the group instead of dragging everyone back to our position.
+      const t = predicted();
+      if (Math.abs(player.getCurrentTime() - t) > 1) { setGrace(1500); player.seekTo(t, true); }
+      lastPoll = { cur: t, at: now(), playing: true };
+      return;
+    }
+    reportLocal();
+  }
+
+  // Seeking has no player event, so poll: a sudden jump = the user scrubbed; slow drift = buffering lag.
+  setInterval(() => {
+    if (!playerReady || !currentVideo) return;
+    const st = player.getPlayerState();
+    if (st === -1 || st === 5) { lastPoll = null; return; }
+    const t = now(), cur = player.getCurrentTime(), rate = player.getPlaybackRate();
+    if (t >= graceUntil && lastPoll) {
+      const expected = lastPoll.playing ? (t - lastPoll.at) / 1000 * rate : 0;
+      const jump = (cur - lastPoll.cur) - expected;
+      if (Math.abs(jump) > 1.5) {
+        reportLocal();
+      } else if (shared.playing && st === 1 && t - lastCorrection > 4000 && Math.abs(cur - predicted()) > 1.2) {
+        const target = predicted();
+        lastCorrection = t;
+        setGrace(1500);
+        player.seekTo(target, true);
+        lastPoll = { cur: target, at: t, playing: true };
+        return;
+      }
+    }
+    lastPoll = { cur, at: t, playing: st === 1 };
+  }, 500);
+
+  // ---------- player setup ----------
+  function showVideo(id) {
+    currentVideo = id;
+    lastPoll = null; lastStable = null;
+    $("placeholder").hidden = true;
+    $("notice").hidden = true;
+    if (!apiReady) return;                 // onYouTubeIframeAPIReady will pick it up
+    if (!player) { createPlayer(id); return; }
+    if (!playerReady) return;              // onReady will sync
+    setGrace(shared.playing ? 3000 : 1500);
+    if (shared.playing) player.loadVideoById({ videoId: id, startSeconds: predicted() });
+    else player.cueVideoById({ videoId: id, startSeconds: shared.time });
+  }
+
+  function createPlayer(id) {
+    player = new YT.Player("player", {
+      videoId: id,
+      playerVars: { playsinline: 1, rel: 0, start: Math.floor(shared.time) },
+      events: {
+        onReady: () => { playerReady = true; syncPlayerToShared(); },
+        onStateChange,
+        onPlaybackRateChange: () => { if (now() >= graceUntil) reportLocal(); },
+        onError: (e) => {
+          const why = { 2: "Invalid video ID.", 5: "This video can't play in an embedded player.",
+                        100: "Video not found or private.", 101: "The owner doesn't allow embedding.",
+                        150: "The owner doesn't allow embedding.", 153: "YouTube rejected the embed. Serve this page over http(s), not file://." }[e.data];
+          showError("loadError", why || `YouTube error ${e.data}.`);
+        },
+      },
+    });
+  }
+
+  window.onYouTubeIframeAPIReady = () => {
+    apiReady = true;
+    if (currentVideo) createPlayer(currentVideo);
+  };
+  const tag = document.createElement("script");
+  tag.src = "https://www.youtube.com/iframe_api";
+  document.head.appendChild(tag);
+
+  // ---------- wire up UI ----------
+  $("createBtn").onclick = createRoom;
+  $("joinBtn").onclick = () => joinRoom($("joinCode").value);
+  $("joinCode").addEventListener("keydown", (e) => { if (e.key === "Enter") joinRoom($("joinCode").value); });
+  $("copyCodeBtn").onclick = (e) => copy(roomCode, e.currentTarget);
+  $("copyLinkBtn").onclick = (e) => copy(inviteLink(), e.currentTarget);
+  $("leaveBtn").onclick = () => { if (peer) peer.destroy(); location.href = location.href.split("#")[0]; };
+  $("notice").onclick = () => { $("notice").hidden = true; syncPlayerToShared(); };
+
+  $("loadForm").onsubmit = (e) => {
+    e.preventDefault();
+    showError("loadError");
+    const v = parseVideo($("urlInput").value);
+    if (!v) { showError("loadError", "That doesn't look like a YouTube link."); return; }
+    shared = { playing: false, time: v.start, rate: 1, at: now() };
+    showVideo(v.id);
+    sendToGroup({ type: "load", videoId: v.id, time: v.start, playing: false, rate: 1 });
+    log(`You loaded a video${links.size ? " for everyone" : ""}.`);
+  };
+
+  if (location.protocol === "file:") $("fileWarn").hidden = false;
+  if (typeof Peer === "undefined") showError("connectError", "Couldn't load PeerJS. Check your internet connection.");
+
+  const m = location.hash.match(/join=([A-Za-z0-9]{6})/);
+  if (m) {
+    $("joinCode").value = m[1].toUpperCase();
+    $("joinHint").textContent = `You've been invited to room ${m[1].toUpperCase()}. Click Join to connect.`;
+    $("joinHint").hidden = false;
+    $("joinBtn").classList.add("primary");
+    $("createBtn").classList.remove("primary");
+    $("joinBtn").focus();
+  }
+})();
+</script>
+</body>
+</html>
