@@ -68,6 +68,8 @@
   #queuePanel { margin-top: 12px; }
   .queue-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   .queue-head h2 { font-size: 16px; margin: 0; }
+  .toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; cursor: pointer; user-select: none; margin-right: 4px; }
+  .toggle input { width: auto; margin: 0; accent-color: var(--accent); }
   #queueEmpty { margin: 8px 0 0; }
   #queueList { list-style: none; margin: 8px 0 0; padding: 0; }
   #queueList li { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); }
@@ -147,12 +149,15 @@
     <div class="queue-head">
       <h2>Up next <span id="queueCount" class="muted"></span></h2>
       <div class="row">
+        <label class="toggle" title="When a video ends, start the next one in the queue. Applies to everyone in the room.">
+          <input type="checkbox" id="autoToggle" checked> Auto-advance
+        </label>
         <button id="skipBtn" hidden>Play next</button>
         <button id="clearBtn" hidden>Clear</button>
       </div>
     </div>
-    <p id="queueEmpty" class="muted">Nothing queued. Anyone in the room can add videos with "Add to queue",
-      and the next one starts for everyone when the current video ends.</p>
+    <p id="queueEmpty" class="muted">Nothing queued. Anyone in the room can add videos with "Add to queue".
+      With auto-advance on, the next one starts for everyone when the current video ends.</p>
     <ol id="queueList"></ol>
   </section>
 
@@ -185,6 +190,8 @@
   // sends the whole list back to everyone ("queue"). Watching alone, you are your own host.
   const QUEUE_MAX = 200;
   let queue = [];                         // [{ id, videoId, start }]
+  let autoAdvance = true;                 // room-wide: start the next queued video when one ends
+  let gotQueue = false;                   // guest: has the host's queue arrived yet?
   let endedVideo = null;                  // set when the current video has finished for someone
   let loadedAt = 0;                       // when the current video was loaded (ignores late "ended" reports)
   const titles = new Map();               // videoId -> title, or null while being fetched
@@ -344,7 +351,7 @@
         updateCount();
         log("A friend joined.");
         if (currentVideo) conn.send({ type: "load", videoId: currentVideo, time: predicted(), playing: shared.playing, rate: shared.rate });
-        conn.send({ type: "queue", items: queue });
+        conn.send({ type: "queue", items: queue, autoAdvance });
       } else {
         roomCode = peer._wtCode;
         showRoom();
@@ -386,10 +393,15 @@
         }
         break;
       }
-      case "queue-op": if (isHost) applyQueueOp(msg); break;
+      case "queue-op": if (isHost) applyQueueOp(msg, true); break;
       case "queue": {
         if (isHost || !Array.isArray(msg.items)) return;
         queue = msg.items.slice(0, QUEUE_MAX).map(cleanItem).filter(Boolean);
+        if (typeof msg.autoAdvance === "boolean" && msg.autoAdvance !== autoAdvance) {
+          autoAdvance = msg.autoAdvance;
+          if (gotQueue) log(`Auto-advance turned ${autoAdvance ? "on" : "off"}.`);
+        }
+        gotQueue = true;
         renderQueue();
         break;
       }
@@ -519,14 +531,14 @@
     else sendToGroup({ type: "queue-op", ...op });
   }
 
-  function applyQueueOp(op) {
+  function applyQueueOp(op, fromFriend) {
     const idx = typeof op.id === "string" ? queue.findIndex((q) => q.id === op.id) : -1;
     switch (op.op) {
       case "add": {
         const item = cleanItem(op.item);
         if (!item || queue.length >= QUEUE_MAX || queue.some((q) => q.id === item.id)) return;
         if (!currentVideo) playForAll(item, false);                          // nothing loaded: load it now
-        else if (endedVideo === currentVideo) playForAll(item, true);         // last video finished: start it
+        else if (autoAdvance && endedVideo === currentVideo) playForAll(item, true);  // last video finished: start it
         else queue.push(item);
         break;
       }
@@ -551,18 +563,23 @@
       case "clear":
         queue = [];
         break;
+      case "auto":
+        if (typeof op.on !== "boolean" || op.on === autoAdvance) return;
+        autoAdvance = op.on;
+        if (fromFriend) log(`A friend turned auto-advance ${autoAdvance ? "on" : "off"}.`);
+        break;
       case "ended":
         // Every viewer reports the end; act on the first report only.
         if (op.videoId !== currentVideo || endedVideo === currentVideo || now() - loadedAt < 3000) return;
         endedVideo = currentVideo;
-        if (!queue.length) return;
+        if (!autoAdvance || !queue.length) return;
         playForAll(queue.shift(), true);
         break;
       default:
         return;
     }
     renderQueue();
-    if (isHost) broadcast({ type: "queue", items: queue });
+    if (isHost) broadcast({ type: "queue", items: queue, autoAdvance });
   }
 
   function playForAll(item, playing) {
@@ -618,6 +635,7 @@
       li.append(el("span", "q-num", String(i + 1)), img, info, actions);
       return li;
     }));
+    $("autoToggle").checked = autoAdvance;
     $("queueCount").textContent = queue.length ? `(${queue.length})` : "";
     $("queueEmpty").hidden = queue.length > 0;
     $("skipBtn").hidden = $("clearBtn").hidden = queue.length === 0;
@@ -688,7 +706,7 @@
     showError("loadError");
     const v = parseVideo($("urlInput").value);
     if (!v) { showError("loadError", "That doesn't look like a YouTube link."); return; }
-    const willPlay = decidesQueue() && (!currentVideo || endedVideo === currentVideo);
+    const willPlay = decidesQueue() && (!currentVideo || (autoAdvance && endedVideo === currentVideo));
     queueOp({ op: "add", item: { id: newItemId(), videoId: v.id, start: v.start } });
     $("urlInput").value = "";
     if (!willPlay) log("You added a video to the queue.");
@@ -699,6 +717,12 @@
     const id = b.closest("li").dataset.id, act = b.dataset.act;
     if (act === "up" || act === "down") queueOp({ op: "move", id, dir: act === "up" ? -1 : 1 });
     else queueOp({ op: act, id });
+  };
+  $("autoToggle").onchange = (e) => {
+    const on = e.target.checked;
+    log(`You turned auto-advance ${on ? "on" : "off"}${links.size ? " for everyone" : ""}.`);
+    if (!decidesQueue()) autoAdvance = on;     // the host's reply confirms it
+    queueOp({ op: "auto", on });
   };
   $("skipBtn").onclick = () => queueOp({ op: "next" });
   $("clearBtn").onclick = () => {
