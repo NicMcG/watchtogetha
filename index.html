@@ -65,6 +65,22 @@
   #log { list-style: none; margin: 12px 0 0; padding: 0; font-size: 13px; color: var(--muted); }
   #log li { padding: 2px 0; }
   #log time { font-variant-numeric: tabular-nums; margin-right: 8px; opacity: .7; }
+  #queuePanel { margin-top: 12px; }
+  .queue-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .queue-head h2 { font-size: 16px; margin: 0; }
+  #queueEmpty { margin: 8px 0 0; }
+  #queueList { list-style: none; margin: 8px 0 0; padding: 0; }
+  #queueList li { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); }
+  .q-num { flex: 0 0 1.4em; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .q-thumb { flex: 0 0 auto; width: 96px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; background: #000; }
+  .q-info { flex: 1 1 auto; min-width: 0; }
+  .q-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+  .q-actions { flex: 0 0 auto; display: flex; gap: 4px; }
+  .q-actions button { padding: 5px 9px; font-size: 13px; }
+  @media (max-width: 520px) {
+    .q-thumb { width: 64px; }
+    .q-num { display: none; }
+  }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -116,15 +132,29 @@
     <form id="loadForm" class="row">
       <input id="urlInput" class="grow" placeholder="Paste a YouTube link or video ID" autocomplete="off">
       <button class="primary" type="submit">Load video</button>
+      <button id="queueBtn" type="button">Add to queue</button>
     </form>
     <div id="loadError" class="error" hidden></div>
   </section>
 
   <div class="player-wrap">
     <div id="player"></div>
-    <div id="placeholder">Load a video. Everyone in the room sees it, and play, pause and seeking stay in sync.</div>
+    <div id="placeholder">Load a video or add some to the queue. Everyone in the room sees it, and play, pause and seeking stay in sync.</div>
     <button id="notice" class="primary" hidden>Click to start playback</button>
   </div>
+
+  <section class="panel" id="queuePanel">
+    <div class="queue-head">
+      <h2>Up next <span id="queueCount" class="muted"></span></h2>
+      <div class="row">
+        <button id="skipBtn" hidden>Play next</button>
+        <button id="clearBtn" hidden>Clear</button>
+      </div>
+    </div>
+    <p id="queueEmpty" class="muted">Nothing queued. Anyone in the room can add videos with "Add to queue",
+      and the next one starts for everyone when the current video ends.</p>
+    <ol id="queueList"></ol>
+  </section>
 
   <ul id="log"></ul>
 </main>
@@ -150,6 +180,15 @@
   let graceUntil = 0;                     // ignore player events right after we change the player ourselves
   let lastStable = null;                  // last of PLAYING/PAUSED/ENDED
   let lastPoll = null, lastCorrection = 0, graceTimer = null;
+
+  // Queue: the host's copy is the real one. Guests send requests to the host ("queue-op") and the host
+  // sends the whole list back to everyone ("queue"). Watching alone, you are your own host.
+  const QUEUE_MAX = 200;
+  let queue = [];                         // [{ id, videoId, start }]
+  let endedVideo = null;                  // set when the current video has finished for someone
+  let loadedAt = 0;                       // when the current video was loaded (ignores late "ended" reports)
+  const titles = new Map();               // videoId -> title, or null while being fetched
+  const decidesQueue = () => isHost || !roomCode;
 
   const now = () => performance.now();
   const predicted = () => shared.time + (shared.playing ? (now() - shared.at) / 1000 * shared.rate : 0);
@@ -305,6 +344,7 @@
         updateCount();
         log("A friend joined.");
         if (currentVideo) conn.send({ type: "load", videoId: currentVideo, time: predicted(), playing: shared.playing, rate: shared.rate });
+        conn.send({ type: "queue", items: queue });
       } else {
         roomCode = peer._wtCode;
         showRoom();
@@ -335,6 +375,8 @@
       case "load":
       case "state": {
         if (typeof msg.time !== "number") return;
+        // Drop play/pause reports about a video we've already moved past (e.g. the queue just advanced).
+        if (msg.type === "state" && msg.videoId && msg.videoId !== currentVideo) return;
         const latency = (link.rtt ?? 100) / 2;
         applyRemote(msg, latency);
         if (isHost) {                      // relay to everyone else, adding the sender's half-RTT
@@ -344,17 +386,26 @@
         }
         break;
       }
+      case "queue-op": if (isHost) applyQueueOp(msg); break;
+      case "queue": {
+        if (isHost || !Array.isArray(msg.items)) return;
+        queue = msg.items.slice(0, QUEUE_MAX).map(cleanItem).filter(Boolean);
+        renderQueue();
+        break;
+      }
     }
   }
 
   // ---------- applying remote state ----------
   function applyRemote(msg, latencyMs) {
+    if (msg.type === "load" && !/^[\w-]{11}$/.test(msg.videoId)) return;
     shared = { playing: !!msg.playing, time: msg.time, rate: msg.rate || 1, at: now() - latencyMs };
+    if (shared.playing) endedVideo = null;
+    if (msg.type === "load") { loadedAt = now(); endedVideo = null; }
     if (msg.type === "load" && msg.videoId !== currentVideo) {
-      if (!/^[\w-]{11}$/.test(msg.videoId)) return;
       showVideo(msg.videoId);
-      $("urlInput").value = "https://youtu.be/" + msg.videoId;
-      log("Friend loaded a new video.");
+      $("urlInput").value = msg.fromQueue ? "" : "https://youtu.be/" + msg.videoId;
+      log(msg.fromQueue ? queueLoadText(shared.playing) : "Friend loaded a new video.");
       return;
     }
     syncPlayerToShared();
@@ -401,9 +452,10 @@
     const playing = st === 1 || (st === 3 && shared.playing);
     const cur = player.getCurrentTime();
     const rate = player.getPlaybackRate();
+    if (playing) endedVideo = null;
     if (shared.playing === playing && shared.rate === rate && Math.abs(cur - predicted()) < 1.0) return; // nothing new
     shared = { playing, time: cur, rate, at: now() };
-    sendToGroup({ type: "state", playing, time: cur, rate });
+    sendToGroup({ type: "state", videoId: currentVideo, playing, time: cur, rate });
   }
 
   function onStateChange(e) {
@@ -412,6 +464,11 @@
     if (s === 0 || s === 1 || s === 2) lastStable = s;
     if (s === 1) $("notice").hidden = true;
     if (s !== 0 && s !== 1 && s !== 2) return;   // ignore buffering / cued / unstarted
+    if (s === 0) {                                // report the pause first, then ask for the next video
+      if (now() >= graceUntil) reportLocal();
+      if (currentVideo) queueOp({ op: "ended", videoId: currentVideo });
+      return;
+    }
     if (now() < graceUntil) return;
     if (s === 1 && shared.playing && prevStable !== 1) {
       // We started playing while the group was already playing (e.g. after autoplay was blocked):
@@ -447,10 +504,130 @@
     lastPoll = { cur, at: t, playing: st === 1 };
   }, 500);
 
+  // ---------- queue ----------
+  function cleanItem(it) {
+    if (!it || typeof it !== "object" || typeof it.id !== "string" || !/^[\w-]{1,40}$/.test(it.id)) return null;
+    if (typeof it.videoId !== "string" || !/^[\w-]{11}$/.test(it.videoId)) return null;
+    const start = Number.isFinite(it.start) && it.start > 0 ? Math.min(it.start, 1e6) : 0;
+    return { id: it.id, videoId: it.videoId, start };
+  }
+  const newItemId = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
+
+  // Anyone can change the queue: the host (or a solo viewer) applies the change, guests ask the host.
+  function queueOp(op) {
+    if (decidesQueue()) applyQueueOp(op);
+    else sendToGroup({ type: "queue-op", ...op });
+  }
+
+  function applyQueueOp(op) {
+    const idx = typeof op.id === "string" ? queue.findIndex((q) => q.id === op.id) : -1;
+    switch (op.op) {
+      case "add": {
+        const item = cleanItem(op.item);
+        if (!item || queue.length >= QUEUE_MAX || queue.some((q) => q.id === item.id)) return;
+        if (!currentVideo) playForAll(item, false);                          // nothing loaded: load it now
+        else if (endedVideo === currentVideo) playForAll(item, true);         // last video finished: start it
+        else queue.push(item);
+        break;
+      }
+      case "remove":
+        if (idx < 0) return;
+        queue.splice(idx, 1);
+        break;
+      case "move": {
+        const to = idx + (op.dir < 0 ? -1 : 1);
+        if (idx < 0 || to < 0 || to >= queue.length) return;
+        [queue[idx], queue[to]] = [queue[to], queue[idx]];
+        break;
+      }
+      case "play":
+        if (idx < 0) return;
+        playForAll(queue.splice(idx, 1)[0], true);
+        break;
+      case "next":
+        if (!queue.length) return;
+        playForAll(queue.shift(), true);
+        break;
+      case "clear":
+        queue = [];
+        break;
+      case "ended":
+        // Every viewer reports the end; act on the first report only.
+        if (op.videoId !== currentVideo || endedVideo === currentVideo || now() - loadedAt < 3000) return;
+        endedVideo = currentVideo;
+        if (!queue.length) return;
+        playForAll(queue.shift(), true);
+        break;
+      default:
+        return;
+    }
+    renderQueue();
+    if (isHost) broadcast({ type: "queue", items: queue });
+  }
+
+  function playForAll(item, playing) {
+    shared = { playing, time: item.start, rate: 1, at: now() };
+    showVideo(item.videoId);
+    $("urlInput").value = "";
+    sendToGroup({ type: "load", videoId: item.videoId, time: item.start, playing, rate: 1, fromQueue: true });
+    log(queueLoadText(playing));
+  }
+  const queueLoadText = (playing) => playing ? "Playing the next video in the queue." : "Loaded a video from the queue.";
+
+  function titleFor(videoId) {
+    if (!titles.has(videoId)) {
+      titles.set(videoId, null);
+      const url = "https://www.youtube.com/oembed?format=json&url=" + encodeURIComponent("https://www.youtube.com/watch?v=" + videoId);
+      fetch(url)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => { if (d && typeof d.title === "string") { titles.set(videoId, d.title.slice(0, 300)); renderQueue(); } })
+        .catch(() => {});
+    }
+    return titles.get(videoId) || `YouTube video ${videoId}`;
+  }
+
+  function renderQueue() {
+    const el = (tag, cls, text) => {
+      const e = document.createElement(tag);
+      if (cls) e.className = cls;
+      if (text != null) e.textContent = text;
+      return e;
+    };
+    const btn = (act, label, text, disabled) => {
+      const b = el("button", null, text);
+      b.type = "button"; b.dataset.act = act; b.title = label; b.setAttribute("aria-label", label);
+      b.disabled = !!disabled;
+      return b;
+    };
+    $("queueList").replaceChildren(...queue.map((item, i) => {
+      const li = el("li");
+      li.dataset.id = item.id;
+      const img = el("img", "q-thumb");
+      img.alt = ""; img.loading = "lazy";
+      img.src = `https://i.ytimg.com/vi/${item.videoId}/mqdefault.jpg`;
+      const info = el("div", "q-info");
+      info.append(el("div", "q-title", titleFor(item.videoId)));
+      if (item.start) info.append(el("div", "muted", `Starts at ${fmt(item.start)}`));
+      const actions = el("div", "q-actions");
+      actions.append(
+        btn("play", "Play now", "▶"),
+        btn("up", "Move up", "↑", i === 0),
+        btn("down", "Move down", "↓", i === queue.length - 1),
+        btn("remove", "Remove from queue", "✕"),
+      );
+      li.append(el("span", "q-num", String(i + 1)), img, info, actions);
+      return li;
+    }));
+    $("queueCount").textContent = queue.length ? `(${queue.length})` : "";
+    $("queueEmpty").hidden = queue.length > 0;
+    $("skipBtn").hidden = $("clearBtn").hidden = queue.length === 0;
+  }
+
   // ---------- player setup ----------
   function showVideo(id) {
     currentVideo = id;
     lastPoll = null; lastStable = null;
+    loadedAt = now(); endedVideo = null;
     $("placeholder").hidden = true;
     $("notice").hidden = true;
     if (!apiReady) return;                 // onYouTubeIframeAPIReady will pick it up
@@ -505,6 +682,27 @@
     showVideo(v.id);
     sendToGroup({ type: "load", videoId: v.id, time: v.start, playing: false, rate: 1 });
     log(`You loaded a video${links.size ? " for everyone" : ""}.`);
+  };
+
+  $("queueBtn").onclick = () => {
+    showError("loadError");
+    const v = parseVideo($("urlInput").value);
+    if (!v) { showError("loadError", "That doesn't look like a YouTube link."); return; }
+    const willPlay = decidesQueue() && (!currentVideo || endedVideo === currentVideo);
+    queueOp({ op: "add", item: { id: newItemId(), videoId: v.id, start: v.start } });
+    $("urlInput").value = "";
+    if (!willPlay) log("You added a video to the queue.");
+  };
+  $("queueList").onclick = (e) => {
+    const b = e.target.closest("button[data-act]");
+    if (!b) return;
+    const id = b.closest("li").dataset.id, act = b.dataset.act;
+    if (act === "up" || act === "down") queueOp({ op: "move", id, dir: act === "up" ? -1 : 1 });
+    else queueOp({ op: act, id });
+  };
+  $("skipBtn").onclick = () => queueOp({ op: "next" });
+  $("clearBtn").onclick = () => {
+    if (confirm(links.size ? "Clear the queue for everyone?" : "Clear the queue?")) queueOp({ op: "clear" });
   };
 
   if (location.protocol === "file:") $("fileWarn").hidden = false;
